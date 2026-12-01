@@ -8,14 +8,14 @@ Extract URLs, file paths, words, quotes, Git hashes, IP addresses, and lines fro
 
 - **Floating Popup Layer:** Uses Rex's native `rex.session.new_layer` to overlay an interactive `fzf` window directly over your active pane.
 - **Dynamic Filter Switching (`ctrl-f`):** Cycle through `all`, `path`, `url`, `osc8`, `word`, `line`, `quote` without leaving the prompt.
-- **OSC 8 Hyperlinks:** Dedicated `osc8` filter extracts embedded terminal hyperlinks. Displays the visible preview text alongside the target URL; selecting, copying, opening, or editing acts directly on the target URL (with line numbers parsed for `$EDITOR`).
+- **OSC 8 Hyperlinks:** Dedicated `osc8` filter extracts embedded terminal hyperlinks. Displays the visible preview text alongside the target URL; selecting, copying, opening, or editing acts directly on the target URL (with line numbers parsed for `open-in-editor`).
 - **Dynamic Grab Area Switching (`ctrl+←` / `ctrl+→` / `ctrl-g`):** Toggle between `recent` (last 120 lines), `full` (entire scrollback), and `window` (all terminal panes in current window).
 - **Multi-Selection:** Select multiple items with `Tab` / `Shift-Tab`.
 - **Action Shortcuts:**
-  - `Enter`: Copy selection to macOS clipboard (`pbcopy`).
+  - `Enter`: Copy selection to macOS clipboard (`pbcopy` locally, OSC 52 relay on remote hosts).
   - `Tab`: Insert selection directly into the active Rex pane (`rex send`).
-  - `Ctrl-O`: Open URL in browser or path in system viewer (`open`).
-  - `Ctrl-E`: Open path in `$EDITOR` or `~/.config/mbianco/open-file-path.sh`.
+  - `Ctrl-O`: Open URL in browser or path in system viewer (`open` locally, `rex open` on remote hosts).
+  - `Ctrl-E`: Open path with `open-in-editor`.
   - `Esc` / `Ctrl-C`: Cancel and close popup.
 - **Custom Filters:** Automatically loads definitions from `~/.config/extrakto/extrakto.conf` or `~/.config/rex/extrakto.conf`.
 

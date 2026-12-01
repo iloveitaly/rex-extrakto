@@ -52,16 +52,14 @@ function M.setup(opts)
         layout = rex.layout.block{
           flavor = "com.superlogical.terminal.shell",
           options = {
-            shell = "zsh",
+            shell = "none",
             theme = {
               background = bg_color,
             },
-            login = true,
             command = {
               "zsh", "-l", "-c",
-              [[python3 "$1" --session "$2" --block "$3" --filter "$4" --grab "$5" --bg-color "$6" 2>>/tmp/extrakto.err; ]]
-                .. [[rex focus -s "$2" "$3" >/dev/null 2>&1]],
-              "rex-extrakto", script_path, ctx.session_id, ctx.block_id, filter, grab, bg_color,
+              [=[python3 "$1" --session "$2" --block "$3" --filter "$4" --grab "$5" --bg-color "$6" --remote-host "$7"; if [[ -n "$2" ]]; then rex focus -s "$2" "$3" >/dev/null 2>&1; else rex focus "$3" >/dev/null 2>&1; fi]=],
+              "rex-extrakto", script_path, ctx.session_id or "", ctx.block_id, filter, grab, bg_color, ctx.server or "",
             },
           },
         },

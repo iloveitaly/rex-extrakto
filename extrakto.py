@@ -7,6 +7,7 @@ Extracted from and inspired by laktak/extrakto, adapted natively for Rex.
 from __future__ import annotations
 
 import argparse
+import base64
 import configparser
 import http.client
 import json
@@ -26,6 +27,8 @@ T_START = time.perf_counter()
 
 
 def log_timing(msg: str) -> None:
+    if not os.environ.get("REX_EXTRAKTO_DEBUG"):
+        return
     elapsed = (time.perf_counter() - T_START) * 1000
     try:
         with open("/tmp/extrakto_timing.log", "a") as f:
@@ -215,34 +218,70 @@ class ExtraktoEngine:
         return deduped
 
 
+def _session_args(session_id: str) -> List[str]:
+    return ["-s", session_id] if session_id else []
+
+
+def _capture_window_blocks(session_id: str, block_id: str, format: str = "text") -> str:
+    """Capture all placed terminal blocks in the target block's window concurrently."""
+    fmt_args = ["--format", format] if format != "text" else []
+    s_args = _session_args(session_id)
+    cmd = ["rex", "block", "ls", *s_args, "--json"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return ""
+
+    try:
+        blocks = json.loads(proc.stdout).get("blocks", [])
+    except json.JSONDecodeError:
+        return ""
+
+    popup_block_id = os.environ.get("REX_BLOCK", "")
+    target_window_id = None
+    for b in blocks:
+        if b.get("block_id") == block_id:
+            target_window_id = b.get("window_id")
+            break
+
+    procs: List[subprocess.Popen] = []
+    for b in blocks:
+        b_id = b.get("block_id")
+        if not b_id or b.get("creator_name") != "com.superlogical.terminal":
+            continue
+        if b.get("placement", "placed") != "placed":
+            continue
+        if target_window_id and b.get("window_id") != target_window_id:
+            continue
+        if popup_block_id and b_id == popup_block_id and popup_block_id != block_id:
+            continue
+        procs.append(
+            subprocess.Popen(
+                ["rex", "capture", *s_args, "-b", b_id, "--trim", *fmt_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+
+    all_text = []
+    for p in procs:
+        stdout, _ = p.communicate()
+        if p.returncode == 0 and stdout:
+            all_text.append(stdout)
+    return "\n".join(all_text)
+
+
 def capture_rex(session_id: str, block_id: str, grab_area: str, format: str = "text") -> str:
     """Capture terminal output from Rex CLI."""
     fmt_args = ["--format", format] if format != "text" else []
+    s_args = _session_args(session_id)
     if grab_area == "window":
-        # Capture all placed blocks in the session
-        cmd = ["rex", "block", "ls", "-s", session_id, "--json"]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        all_text = []
-        if proc.returncode == 0:
-            try:
-                data = json.loads(proc.stdout)
-                for b in data.get("blocks", []):
-                    b_id = b.get("block_id")
-                    if b.get("creator_name") == "com.superlogical.terminal" and b_id:
-                        cap = subprocess.run(
-                            ["rex", "capture", "-s", session_id, "-b", b_id, "--trim", *fmt_args],
-                            capture_output=True,
-                            text=True,
-                        )
-                        if cap.returncode == 0:
-                            all_text.append(cap.stdout)
-            except json.JSONDecodeError:
-                pass
-        if all_text:
-            return "\n".join(all_text)
+        window_text = _capture_window_blocks(session_id, block_id, format=format)
+        if window_text:
+            return window_text
 
     # Default to target block capture
-    cmd = ["rex", "capture", "-s", session_id, "-b", block_id, "--trim", *fmt_args]
+    cmd = ["rex", "capture", *s_args, "-b", block_id, "--trim", *fmt_args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out = proc.stdout if proc.returncode == 0 else ""
 
@@ -255,17 +294,61 @@ def capture_rex(session_id: str, block_id: str, grab_area: str, format: str = "t
 
 
 def capture_rex_all(session_id: str, block_id: str, grab_area: str) -> Tuple[str, str]:
-    """Capture both plaintext and VT escape sequences from Rex."""
-    text = capture_rex(session_id, block_id, grab_area, format="text")
-    vt = capture_rex(session_id, block_id, grab_area, format="vt")
+    """Capture both plaintext and VT escape sequences from Rex concurrently."""
+    if grab_area == "window":
+        text = capture_rex(session_id, block_id, grab_area, format="text")
+        vt = capture_rex(session_id, block_id, grab_area, format="vt")
+        return text, vt
+
+    s_args = _session_args(session_id)
+    proc_text = subprocess.Popen(
+        ["rex", "capture", *s_args, "-b", block_id, "--trim"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc_vt = subprocess.Popen(
+        ["rex", "capture", *s_args, "-b", block_id, "--trim", "--format", "vt"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    text_out, _ = proc_text.communicate()
+    vt_out, _ = proc_vt.communicate()
+
+    text = text_out if proc_text.returncode == 0 else ""
+    vt = vt_out if proc_vt.returncode == 0 else ""
+
+    if grab_area == "recent":
+        lines = text.splitlines()
+        text = "\n".join(lines[-120:])
+
     return text, vt
 
 
-def copy_to_clipboard(text: str) -> None:
-    """Copy text to system clipboard."""
-    if sys.platform == "darwin":
+def _emit_osc52(text: str) -> None:
+    """Write an OSC 52 clipboard sequence directly to the controlling terminal."""
+    payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    seq = f"\x1b]52;c;{payload}\x07"
+    try:
+        with open("/dev/tty", "w", encoding="ascii", errors="ignore") as tty:
+            tty.write(seq)
+            tty.flush()
+        time.sleep(0.03)
+    except OSError:
+        pass
+
+
+def copy_to_clipboard(text: str, remote_host: str = "") -> None:
+    """Copy text to system clipboard (using OSC 52 relay on remote hosts)."""
+    if sys.platform == "darwin" and not remote_host:
         env = {**os.environ, "LC_CTYPE": "UTF-8"}
         subprocess.run(["pbcopy"], input=text.encode("utf-8"), env=env, check=False)
+        return
+
+    _emit_osc52(text)
+    if shutil.which("pbcopy"):
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
     elif shutil.which("wl-copy"):
         subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=False)
     elif shutil.which("xclip"):
@@ -274,7 +357,7 @@ def copy_to_clipboard(text: str) -> None:
 
 def send_to_rex(session_id: str, block_id: str, text: str) -> None:
     """Send text directly into the Rex terminal block."""
-    cmd = ["rex", "send", "-s", session_id, "-b", block_id, "--", text]
+    cmd = ["rex", "send", *_session_args(session_id), "-b", block_id, "--", text]
     subprocess.run(cmd, check=False)
 
 
@@ -305,33 +388,43 @@ def normalize_for_editor(target: str) -> str:
     return target
 
 
-def open_item(item: str) -> None:
-    """Open URL or path with system opener."""
+def open_item(item: str, remote_host: str = "") -> None:
+    """Open URL or path with Rex client opener (when remote) or system opener."""
     target = resolve_target(item)
-    if sys.platform == "darwin":
+    cmd_target = target
+    if cmd_target.startswith("file://"):
+        parsed = urllib.parse.urlparse(cmd_target)
+        parsed_path = urllib.parse.unquote(parsed.path)
+        if parsed_path and os.path.exists(parsed_path):
+            cmd_target = parsed_path
+
+    if sys.platform == "darwin" and not remote_host:
         subprocess.run(["open", target], check=False)
-    elif shutil.which("xdg-open"):
-        cmd_target = target
-        if cmd_target.startswith("file://"):
-            parsed = urllib.parse.urlparse(cmd_target)
-            cmd_target = urllib.parse.unquote(parsed.path)
+        return
+
+    if shutil.which("rex"):
+        proc = subprocess.run(["rex", "open", cmd_target], capture_output=True, text=True)
+        if proc.returncode == 0:
+            return
+
+    if shutil.which("xdg-open"):
         subprocess.run(["xdg-open", cmd_target], check=False)
+    elif shutil.which("open"):
+        subprocess.run(["open", target], check=False)
 
 
-def edit_item(item: str) -> None:
-    """Open path in editor or custom open hook."""
+def edit_item(item: str, remote_host: str = "") -> None:
+    """Open a path with open-in-editor."""
     target = normalize_for_editor(resolve_target(item))
     if target.startswith(("http://", "https://")):
-        open_item(target)
+        open_item(target, remote_host=remote_host)
         return
 
-    open_hook = Path.home() / ".config" / "mbianco" / "open-file-path.sh"
-    if open_hook.is_file() and os.access(open_hook, os.X_OK):
-        subprocess.run([str(open_hook), target], check=False)
+    opener = shutil.which("open-in-editor")
+    if not opener:
+        print("rex-extrakto error: open-in-editor not found on PATH.", file=sys.stderr)
         return
-
-    editor = "nvim" if shutil.which("nvim") else "open"
-    subprocess.run([editor, target], check=False)
+    subprocess.run([opener, "--", target], check=False)
 
 
 def find_fzf() -> Optional[str]:
@@ -480,6 +573,7 @@ def run_fzf_loop(
     bg_color: str = "#282c34",
     bg_highlight: str = "#3e4452",
     min_length: int = 5,
+    remote_host: str = "",
 ) -> None:
     """Interactive selector using a single persistent fzf instance with in-place reloading."""
     fzf_bin = find_fzf()
@@ -582,16 +676,16 @@ def run_fzf_loop(
     joined_text = "\n".join(resolved_selections)
 
     if key == "enter" and joined_text:
-        copy_to_clipboard(joined_text)
+        copy_to_clipboard(joined_text, remote_host=remote_host)
     elif key == "tab" and joined_text:
         insert_text = " ".join(resolved_selections)
         send_to_rex(session_id, block_id, insert_text)
     elif key == "ctrl-o" and resolved_selections:
         for item in resolved_selections:
-            open_item(item)
+            open_item(item, remote_host=remote_host)
     elif key == "ctrl-e" and resolved_selections:
         for item in resolved_selections:
-            edit_item(item)
+            edit_item(item, remote_host=remote_host)
 
     # Cleanup temp directory
     shutil.rmtree(temp_dir_str, ignore_errors=True)
@@ -606,6 +700,7 @@ def main() -> None:
     parser.add_argument("--min-length", type=int, default=5, help="Minimum word length")
     parser.add_argument("--bg-color", default="#282c34", help="Solid background color")
     parser.add_argument("--bg-highlight", default="#3e4452", help="Solid background highlight for selected row")
+    parser.add_argument("--remote-host", default="", help="Remote Rex server label when invoked from a remote host")
 
     # Fast IPC actions for dynamic in-place fzf updates
     parser.add_argument("--state-dir", default="", help="Internal IPC state directory for fzf socket communication")
@@ -637,6 +732,7 @@ def main() -> None:
         bg_color=args.bg_color,
         bg_highlight=args.bg_highlight,
         min_length=args.min_length,
+        remote_host=args.remote_host,
     )
 
 
